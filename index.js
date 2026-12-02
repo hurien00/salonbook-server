@@ -43,6 +43,17 @@ app.use(
   }),
 );
 
+// Stripe webhooks must receive the raw request body so the signature can be verified.
+// This route must be registered before express.json(), otherwise the body is parsed
+// and Stripe's signature verification will fail.
+// Accept both paths so local `stripe listen --forward-to .../api/webhooks/stripe`
+// and dashboard webhooks configured at either URL are handled.
+app.post(
+  ['/webhooks/stripe', '/api/webhooks/stripe'],
+  express.raw({ type: 'application/json', limit: '1mb' }),
+  handleStripeWebhook,
+);
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
@@ -272,6 +283,151 @@ function buildReceipt(session, transaction) {
     timeSlot: appointment?.timeSlot || session?.metadata?.timeSlot || '',
     paymentStatus: appointment?.paymentStatus || 'paid',
   };
+}
+
+async function recordPaidCheckoutSession(session) {
+  const appointmentId = session?.metadata?.appointmentId;
+  if (!appointmentId || !ObjectId.isValid(String(appointmentId))) {
+    throw new Error('Stripe session is missing a valid appointmentId metadata value');
+  }
+
+  const appointmentObjectId = new ObjectId(String(appointmentId));
+  const appointment = await appointmentsCollection.findOne({ _id: appointmentObjectId });
+  if (!appointment) {
+    // Acknowledge the event so Stripe does not retry forever for a deleted appointment.
+    console.warn(`Stripe webhook received for missing appointment ${appointmentId}`);
+    return null;
+  }
+
+  const customerId = session?.metadata?.customerId || '';
+  const customerIdValue = ObjectId.isValid(String(customerId))
+    ? new ObjectId(String(customerId))
+    : String(customerId);
+
+  await appointmentsCollection.updateOne(
+    { _id: appointmentObjectId },
+    { $set: { paymentStatus: 'paid', updatedAt: new Date() } },
+  );
+
+  await transactionsCollection.updateOne(
+    { stripeSessionId: String(session.id) },
+    {
+      $set: {
+        appointmentId: appointmentObjectId,
+        customerId: customerIdValue,
+        amount: Number(session.amount_total || 0) / 100,
+        currency: String(session.currency || 'bdt').toLowerCase(),
+        stripeSessionId: String(session.id),
+        status: 'paid',
+        updatedAt: new Date(),
+      },
+      $setOnInsert: { createdAt: new Date() },
+    },
+    { upsert: true },
+  );
+
+  const transaction = await transactionsCollection.findOne({
+    stripeSessionId: String(session.id),
+  });
+  const [data] = await enrichTransactions([transaction]);
+  return data;
+}
+
+async function recordFailedCheckoutSession(session) {
+  const appointmentId = session?.metadata?.appointmentId;
+  if (!appointmentId || !ObjectId.isValid(String(appointmentId))) return null;
+
+  const appointmentObjectId = new ObjectId(String(appointmentId));
+  const appointment = await appointmentsCollection.findOne({ _id: appointmentObjectId });
+  if (!appointment) return null;
+
+  // Never downgrade a transaction that has already been marked paid.
+  const existing = await transactionsCollection.findOne({
+    stripeSessionId: String(session.id),
+  });
+  if (existing && normalizeStatus(existing.status, '') === 'paid') return null;
+
+  const customerId = session?.metadata?.customerId || '';
+  const customerIdValue = ObjectId.isValid(String(customerId))
+    ? new ObjectId(String(customerId))
+    : String(customerId);
+
+  await transactionsCollection.updateOne(
+    { stripeSessionId: String(session.id) },
+    {
+      $set: {
+        appointmentId: appointmentObjectId,
+        customerId: customerIdValue,
+        amount: Number(session.amount_total || 0) / 100,
+        currency: String(session.currency || 'bdt').toLowerCase(),
+        stripeSessionId: String(session.id),
+        status: 'failed',
+        updatedAt: new Date(),
+      },
+      $setOnInsert: { createdAt: new Date() },
+    },
+    { upsert: true },
+  );
+
+  return null;
+}
+
+async function handleStripeWebhook(req, res) {
+  const signature = req.headers['stripe-signature'];
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+  if (!webhookSecret) {
+    console.error('Missing STRIPE_WEBHOOK_SECRET; cannot verify Stripe webhook');
+    return res.status(500).json({
+      received: false,
+      message: 'Stripe webhook secret is not configured on the server',
+    });
+  }
+
+  if (!signature) {
+    return res.status(400).json({
+      received: false,
+      message: 'Missing stripe-signature header',
+    });
+  }
+
+  let event;
+  try {
+    const stripe = getStripeClient();
+    event = stripe.webhooks.constructEvent(req.body, signature, webhookSecret);
+  } catch (error) {
+    console.error('Stripe webhook signature verification failed:', error.message);
+    return res.status(400).json({
+      received: false,
+      message: 'Invalid Stripe webhook signature',
+    });
+  }
+
+  try {
+    if (
+      event.type === 'checkout.session.completed' ||
+      event.type === 'checkout.session.async_payment_succeeded'
+    ) {
+      const session = event.data.object;
+      if (session.payment_status === 'paid') {
+        await recordPaidCheckoutSession(session);
+      }
+    } else if (
+      event.type === 'checkout.session.async_payment_failed' ||
+      event.type === 'checkout.session.expired'
+    ) {
+      await recordFailedCheckoutSession(event.data.object);
+    }
+
+    return res.json({ received: true });
+  } catch (error) {
+    console.error('Stripe webhook handling failed:', error);
+    // Returning 500 tells Stripe to retry the event later.
+    return res.status(500).json({
+      received: false,
+      message: 'Stripe webhook processing failed',
+    });
+  }
 }
 
 async function resolveRequestUser(req) {
@@ -1180,7 +1336,9 @@ async function startServer() {
       }
     });
 
-    // Verify a completed Stripe Checkout Session and record the transaction
+    // Read-only verification for the Stripe success page.
+    // This route NEVER marks an appointment as paid or writes a transaction.
+    // The verified Stripe webhook (/webhooks/stripe) is the only writer.
     app.post('/transactions/checkout-verify', async (req, res) => {
       try {
         const currentUser = await resolveRequestUser(req);
@@ -1226,41 +1384,28 @@ async function startServer() {
           });
         }
 
-        const customerId = session.metadata?.customerId || currentUserId;
-        const customerIdValue = ObjectId.isValid(String(customerId))
-          ? new ObjectId(String(customerId))
-          : String(customerId);
-
-        await appointmentsCollection.updateOne(
-          { _id: new ObjectId(String(appointmentId)) },
-          { $set: { paymentStatus: 'paid', updatedAt: new Date() } },
-        );
-
-        await transactionsCollection.updateOne(
-          { stripeSessionId: String(sessionId) },
-          {
-            $set: {
-              appointmentId: new ObjectId(String(appointmentId)),
-              customerId: customerIdValue,
-              amount: Number(session.amount_total || 0) / 100,
-              currency: String(session.currency || 'bdt').toLowerCase(),
-              stripeSessionId: String(sessionId),
-              status: 'paid',
-              updatedAt: new Date(),
-            },
-            $setOnInsert: { createdAt: new Date() },
-          },
-          { upsert: true },
-        );
-
+        // Read-only lookup. The transaction is created/updated exclusively by the
+        // signature-verified Stripe webhook.
         const transaction = await transactionsCollection.findOne({
           stripeSessionId: String(sessionId),
         });
+
+        if (!transaction) {
+          return res.json({
+            success: true,
+            pending: true,
+            message:
+              'Stripe has confirmed the payment. The booking will be marked paid after the verified webhook is processed.',
+            receipt: buildReceipt(session, null),
+          });
+        }
+
         const [data] = await enrichTransactions([transaction]);
 
         return res.json({
           success: true,
-          message: 'Payment verified and recorded successfully',
+          pending: normalizeStatus(transaction.status, '') !== 'paid',
+          message: 'Payment verified',
           data,
           receipt: buildReceipt(session, data),
         });

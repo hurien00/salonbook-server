@@ -168,25 +168,6 @@ const checkoutVerify = async (req, res, next) => {
     }
 
     const appointmentId = session.metadata?.appointmentId;
-    const customerId = session.metadata?.customerId || req.user._id.toString();
-
-    // Check if already recorded (idempotent check, e.g. from webhook)
-    let transaction = await Transaction.findOne({ stripeSessionId: sessionId })
-      .populate('customerId', 'name email')
-      .populate({
-        path: 'appointmentId',
-        populate: { path: 'serviceId', select: 'serviceName category price duration image' },
-      });
-
-    if (transaction && transaction.status === 'paid') {
-      return res.json({
-        success: true,
-        alreadyVerified: true,
-        message: 'Payment already verified',
-        data: transaction,
-        receipt: buildReceipt(session, transaction),
-      });
-    }
 
     if (!appointmentId) {
       return res.status(400).json({
@@ -195,33 +176,28 @@ const checkoutVerify = async (req, res, next) => {
       });
     }
 
-    // Fallback sync if webhook has not yet arrived after Stripe confirmed payment
-    await Appointment.findByIdAndUpdate(appointmentId, {
-      paymentStatus: 'paid',
-    });
-
-    transaction = await Transaction.findOneAndUpdate(
-      { stripeSessionId: sessionId },
-      {
-        appointmentId,
-        customerId,
-        amount: (session.amount_total || 0) / 100,
-        currency: session.currency || 'usd',
-        stripeSessionId: sessionId,
-        status: 'paid',
-      },
-      { upsert: true, new: true }
-    )
+    // Read-only lookup. The verified Stripe webhook is the only writer.
+    const transaction = await Transaction.findOne({ stripeSessionId: sessionId })
       .populate('customerId', 'name email')
       .populate({
         path: 'appointmentId',
         populate: { path: 'serviceId', select: 'serviceName category price duration image' },
       });
 
+    if (!transaction) {
+      return res.json({
+        success: true,
+        pending: true,
+        message:
+          'Stripe has confirmed the payment. The booking will be marked paid after the verified webhook is processed.',
+        receipt: buildReceipt(session, null),
+      });
+    }
+
     return res.json({
       success: true,
-      alreadyVerified: false,
-      message: 'Payment verified and recorded successfully',
+      pending: transaction.status !== 'paid',
+      message: 'Payment verified',
       data: transaction,
       receipt: buildReceipt(session, transaction),
     });
