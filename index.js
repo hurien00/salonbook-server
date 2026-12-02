@@ -6,6 +6,7 @@ import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
 import multer from 'multer';
 import fs from 'fs';
+import Stripe from 'stripe';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -127,6 +128,152 @@ let servicesCollection;
 let appointmentsCollection;
 let transactionsCollection;
 
+function buildCustomerQuery(currentUser) {
+  const orConditions = [];
+  if (currentUser?._id) {
+    orConditions.push({ customerId: String(currentUser._id) });
+    if (ObjectId.isValid(String(currentUser._id))) {
+      orConditions.push({ customerId: new ObjectId(String(currentUser._id)) });
+    }
+  }
+  if (currentUser?.id) {
+    orConditions.push({ customerId: String(currentUser.id) });
+  }
+  if (currentUser?.email) {
+    orConditions.push({ customerEmail: String(currentUser.email).toLowerCase() });
+  }
+  return orConditions.length > 0 ? { $or: orConditions } : { customerId: '__none__' };
+}
+
+function idVariants(values) {
+  const variants = [];
+  const seen = new Set();
+
+  for (const value of values) {
+    if (value === undefined || value === null || value === '') continue;
+    const str = String(value);
+
+    if (!seen.has(str)) {
+      seen.add(str);
+      variants.push(str);
+    }
+    if (ObjectId.isValid(str) && !seen.has(`oid:${str}`)) {
+      seen.add(`oid:${str}`);
+      variants.push(new ObjectId(str));
+    }
+  }
+
+  return variants;
+}
+
+function normalizeStatus(value, fallback) {
+  const status = String(value || fallback).trim().toLowerCase();
+  return status || fallback;
+}
+
+async function enrichAppointments(appointments) {
+  const items = Array.isArray(appointments) ? appointments.filter(Boolean) : [];
+  if (items.length === 0) return [];
+
+  const [services, customers] = await Promise.all([
+    servicesCollection
+      .find({ _id: { $in: idVariants(items.map((item) => item.serviceId)) } })
+      .toArray(),
+    usersCollection
+      .find({ _id: { $in: idVariants(items.map((item) => item.customerId)) } })
+      .toArray(),
+  ]);
+
+  const serviceMap = new Map(services.map((item) => [String(item._id), item]));
+  const customerMap = new Map(customers.map((item) => [String(item._id), item]));
+
+  return items.map((item) => {
+    const service = serviceMap.get(String(item.serviceId));
+    const customer = customerMap.get(String(item.customerId));
+
+    return {
+      ...item,
+      status: normalizeStatus(item.status, 'pending'),
+      paymentStatus: normalizeStatus(item.paymentStatus, 'unpaid'),
+      serviceId: service || item.serviceId,
+      customerId: customer || item.customerId,
+      serviceName: item.serviceName || service?.serviceName || '',
+      customerEmail: item.customerEmail || customer?.email || '',
+    };
+  });
+}
+
+async function enrichTransactions(transactions) {
+  const items = Array.isArray(transactions) ? transactions.filter(Boolean) : [];
+  if (items.length === 0) return [];
+
+  const rawAppointments = await appointmentsCollection
+    .find({ _id: { $in: idVariants(items.map((item) => item.appointmentId)) } })
+    .toArray();
+  const enrichedAppointments = await enrichAppointments(rawAppointments);
+  const appointmentMap = new Map(
+    enrichedAppointments.map((item) => [String(item._id), item]),
+  );
+
+  const customers = await usersCollection
+    .find({ _id: { $in: idVariants(items.map((item) => item.customerId)) } })
+    .toArray();
+  const customerMap = new Map(customers.map((item) => [String(item._id), item]));
+
+  return items.map((item) => ({
+    ...item,
+    status: normalizeStatus(item.status, 'paid'),
+    customerId: customerMap.get(String(item.customerId)) || item.customerId,
+    appointmentId: appointmentMap.get(String(item.appointmentId)) || item.appointmentId,
+  }));
+}
+
+function getStripeClient() {
+  const key = process.env.STRIPE_SECRET_KEY;
+  if (!key) {
+    throw new Error('Stripe secret key is not configured on the server');
+  }
+  return new Stripe(key);
+}
+
+function buildReceipt(session, transaction) {
+  const paymentIntent =
+    typeof session?.payment_intent === 'object' ? session.payment_intent : null;
+  const appointment =
+    transaction?.appointmentId && typeof transaction.appointmentId === 'object'
+      ? transaction.appointmentId
+      : null;
+  const service =
+    appointment?.serviceId && typeof appointment.serviceId === 'object'
+      ? appointment.serviceId
+      : null;
+  const customer =
+    transaction?.customerId && typeof transaction.customerId === 'object'
+      ? transaction.customerId
+      : null;
+
+  return {
+    sessionId: session?.id || transaction?.stripeSessionId,
+    transactionId: paymentIntent?.id || session?.id || transaction?.stripeSessionId,
+    amount:
+      session?.amount_total != null ? session.amount_total / 100 : Number(transaction?.amount || 0),
+    currency: session?.currency || transaction?.currency || 'bdt',
+    customerEmail: session?.customer_email || customer?.email || '',
+    paymentDate: session?.created
+      ? new Date(session.created * 1000).toISOString()
+      : transaction?.createdAt,
+    serviceName:
+      session?.line_items?.data?.[0]?.description ||
+      service?.serviceName ||
+      appointment?.serviceName ||
+      session?.metadata?.serviceName ||
+      'Salon Service Appointment',
+    appointmentDate: appointment?.appointmentDate || session?.metadata?.appointmentDate || '',
+    timeSlot: appointment?.timeSlot || session?.metadata?.timeSlot || '',
+    paymentStatus: appointment?.paymentStatus || 'paid',
+  };
+}
+
 async function resolveRequestUser(req) {
   const userId = req.headers['x-user-id'] ? String(req.headers['x-user-id']).trim() : null;
   const userEmail = req.headers['x-user-email']
@@ -139,8 +286,8 @@ async function resolveRequestUser(req) {
   if (usersCollection && (userId || userEmail)) {
     const orConditions = [];
     if (userId) {
+      orConditions.push({ _id: userId }, { id: userId });
       if (ObjectId.isValid(userId)) orConditions.push({ _id: new ObjectId(userId) });
-      orConditions.push({ id: userId });
     }
     if (userEmail) orConditions.push({ email: userEmail });
 
@@ -216,6 +363,82 @@ async function startServer() {
       }
     });
 
+    // Admin: list & filter customers
+    app.get('/users', requireAdmin, async (req, res) => {
+      try {
+        const { search, status } = req.query;
+        const query = { role: { $ne: 'admin' } };
+
+        if (status === 'active') {
+          query.isBlocked = { $ne: true };
+        } else if (status === 'blocked') {
+          query.isBlocked = true;
+        }
+
+        if (search && String(search).trim()) {
+          const regex = new RegExp(String(search).trim(), 'i');
+          query.$or = [{ name: regex }, { email: regex }, { phone: regex }];
+        }
+
+        const data = await usersCollection.find(query).sort({ createdAt: -1 }).toArray();
+        return res.json({ success: true, data });
+      } catch (error) {
+        console.error('Error fetching filtered users:', error);
+        return res.status(500).json({ success: false, message: 'Failed to load customers' });
+      }
+    });
+
+    // Admin: single customer + appointments
+    app.get('/users/:id', requireAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const filter = { _id: { $in: idVariants([id]) } };
+        const userDoc = await usersCollection.findOne(filter);
+        if (!userDoc) {
+          return res.status(404).json({ success: false, message: 'User not found' });
+        }
+
+        const customerApps = await appointmentsCollection
+          .find(buildCustomerQuery(userDoc))
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        return res.json({
+          success: true,
+          data: { user: userDoc, appointments: customerApps },
+        });
+      } catch (error) {
+        console.error('Error fetching user details:', error);
+        return res.status(500).json({ success: false, message: 'Failed to load user details' });
+      }
+    });
+
+    // Admin: block / unblock customer
+    app.patch('/users/:id/block', requireAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+        const filter = { _id: { $in: idVariants([id]) } };
+        const userDoc = await usersCollection.findOne(filter);
+        if (!userDoc) {
+          return res.status(404).json({ success: false, message: 'User not found' });
+        }
+
+        const nextBlocked = !Boolean(userDoc.isBlocked);
+        await usersCollection.updateOne(filter, {
+          $set: { isBlocked: nextBlocked, updatedAt: new Date() },
+        });
+
+        return res.json({
+          success: true,
+          message: `User ${nextBlocked ? 'blocked' : 'unblocked'} successfully`,
+          data: { isBlocked: nextBlocked },
+        });
+      } catch (error) {
+        console.error('Error toggling user block:', error);
+        return res.status(500).json({ success: false, message: 'Failed to update user status' });
+      }
+    });
+
     // Update logged-in user/admin profile
     app.put('/auth/profile', async (req, res) => {
       try {
@@ -265,6 +488,41 @@ async function startServer() {
       }
     });
 
+    // Customer appointment stats
+    app.get('/appointments/stats/customer', async (req, res) => {
+      try {
+        const currentUser = await resolveRequestUser(req);
+        if (!currentUser) {
+          return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+
+        const items = await appointmentsCollection.find(buildCustomerQuery(currentUser)).toArray();
+        let pending = 0;
+        let confirmed = 0;
+        let cancelled = 0;
+
+        for (const item of items) {
+          const st = String(item.status || 'Pending').toLowerCase();
+          if (st === 'confirmed') confirmed += 1;
+          else if (st === 'cancelled') cancelled += 1;
+          else pending += 1;
+        }
+
+        return res.json({
+          success: true,
+          data: {
+            total: items.length,
+            pending,
+            confirmed,
+            cancelled,
+          },
+        });
+      } catch (error) {
+        console.error('Error fetching customer stats:', error);
+        return res.status(500).json({ success: false, message: 'Failed to load customer stats' });
+      }
+    });
+
     // Admin overview KPI stats
     app.get('/appointments/stats/admin', async (_req, res) => {
       try {
@@ -281,7 +539,7 @@ async function startServer() {
           appointmentsCollection.countDocuments({}),
           appointmentsCollection.countDocuments({ status: { $in: ['Pending', 'pending'] } }),
           appointmentsCollection.countDocuments({ status: { $in: ['Confirmed', 'confirmed'] } }),
-          transactionsCollection.find({ status: 'succeeded' }).toArray(),
+          transactionsCollection.find({ status: { $in: ['paid', 'succeeded'] } }).toArray(),
         ]);
 
         const totalSuccessfulPayments = successfulTransactions.length;
@@ -574,8 +832,8 @@ async function startServer() {
           timeSlot: cleanSlot,
           message: message ? String(message).trim() : '',
           servicePrice: Number(service.price || 0),
-          paymentStatus: 'Unpaid',
-          status: 'Pending',
+          paymentStatus: 'unpaid',
+          status: 'pending',
           createdAt: new Date(),
           updatedAt: new Date(),
         };
@@ -592,6 +850,53 @@ async function startServer() {
       }
     });
 
+    // Admin: all appointments with optional status/search filters
+    app.get('/appointments/admin/all', requireAdmin, async (req, res) => {
+      try {
+        const { status, search } = req.query;
+        const query = {};
+
+        if (status && String(status).toLowerCase() !== 'all') {
+          const normalized = String(status).toLowerCase();
+          query.status = {
+            $in: [normalized, normalized.charAt(0).toUpperCase() + normalized.slice(1)],
+          };
+        }
+
+        const appointments = await appointmentsCollection
+          .find(query)
+          .sort({ createdAt: -1 })
+          .toArray();
+        let data = await enrichAppointments(appointments);
+
+        const term = String(search || '').trim().toLowerCase();
+        if (term) {
+          data = data.filter((item) => {
+            const customerName =
+              item.customerId && typeof item.customerId === 'object'
+                ? String(item.customerId.name || '')
+                : '';
+            const serviceName =
+              item.serviceId && typeof item.serviceId === 'object'
+                ? String(item.serviceId.serviceName || '')
+                : String(item.serviceName || '');
+            return (
+              customerName.toLowerCase().includes(term) ||
+              String(item.customerEmail || '').toLowerCase().includes(term) ||
+              serviceName.toLowerCase().includes(term)
+            );
+          });
+        }
+
+        return res.json({ success: true, count: data.length, data });
+      } catch (error) {
+        console.error('Error fetching admin appointments:', error);
+        return res
+          .status(500)
+          .json({ success: false, message: 'Failed to load appointments' });
+      }
+    });
+
     // Get appointments (Admin: all; Customer: own)
     app.get('/appointments', async (req, res) => {
       try {
@@ -601,27 +906,85 @@ async function startServer() {
         }
 
         const role = String(currentUser.role || 'customer').toLowerCase();
-        const query = {};
+        const query = role === 'admin' ? {} : buildCustomerQuery(currentUser);
 
-        if (role !== 'admin') {
-          const orConditions = [];
-          if (currentUser._id) {
-            orConditions.push({ customerId: String(currentUser._id) });
-            if (ObjectId.isValid(String(currentUser._id))) {
-              orConditions.push({ customerId: new ObjectId(String(currentUser._id)) });
-            }
-          }
-          if (currentUser.email) {
-            orConditions.push({ customerEmail: String(currentUser.email).toLowerCase() });
-          }
-          query.$or = orConditions;
-        }
-
-        const data = await appointmentsCollection.find(query).sort({ createdAt: -1 }).toArray();
+        const appointments = await appointmentsCollection
+          .find(query)
+          .sort({ createdAt: -1 })
+          .toArray();
+        const data = await enrichAppointments(appointments);
         return res.json({ success: true, data });
       } catch (error) {
         console.error('Error fetching appointments:', error);
         return res.status(500).json({ success: false, message: 'Failed to fetch appointments' });
+      }
+    });
+
+    // Admin: confirm a pending appointment
+    app.patch('/appointments/:id/confirm', requireAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).json({ success: false, message: 'Invalid appointment ID' });
+        }
+
+        const appointment = await appointmentsCollection.findOne({ _id: new ObjectId(id) });
+        if (!appointment) {
+          return res.status(404).json({ success: false, message: 'Appointment not found' });
+        }
+        if (normalizeStatus(appointment.status, 'pending') === 'cancelled') {
+          return res.status(400).json({
+            success: false,
+            message: 'Cancelled appointments cannot be confirmed',
+          });
+        }
+
+        const updated = await appointmentsCollection.findOneAndUpdate(
+          { _id: new ObjectId(id) },
+          { $set: { status: 'confirmed', updatedAt: new Date() } },
+          { returnDocument: 'after' },
+        );
+        const [data] = await enrichAppointments([updated?.value || updated]);
+
+        return res.json({
+          success: true,
+          message: 'Appointment confirmed successfully',
+          data,
+        });
+      } catch (error) {
+        console.error('Error confirming appointment:', error);
+        return res.status(500).json({ success: false, message: 'Failed to confirm appointment' });
+      }
+    });
+
+    // Admin: cancel an appointment
+    app.patch('/appointments/:id/admin-cancel', requireAdmin, async (req, res) => {
+      try {
+        const { id } = req.params;
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).json({ success: false, message: 'Invalid appointment ID' });
+        }
+
+        const appointment = await appointmentsCollection.findOne({ _id: new ObjectId(id) });
+        if (!appointment) {
+          return res.status(404).json({ success: false, message: 'Appointment not found' });
+        }
+
+        const updated = await appointmentsCollection.findOneAndUpdate(
+          { _id: new ObjectId(id) },
+          { $set: { status: 'cancelled', updatedAt: new Date() } },
+          { returnDocument: 'after' },
+        );
+        const [data] = await enrichAppointments([updated?.value || updated]);
+
+        return res.json({
+          success: true,
+          message: 'Appointment cancelled successfully',
+          data,
+        });
+      } catch (error) {
+        console.error('Error cancelling appointment:', error);
+        return res.status(500).json({ success: false, message: 'Failed to cancel appointment' });
       }
     });
 
@@ -645,7 +1008,7 @@ async function startServer() {
 
         const rawStatus = String(req.body.status || '').trim().toLowerCase();
         const targetStatus =
-          rawStatus === 'confirmed' ? 'Confirmed' : rawStatus === 'cancelled' ? 'Cancelled' : null;
+          rawStatus === 'confirmed' ? 'confirmed' : rawStatus === 'cancelled' ? 'cancelled' : null;
 
         if (!targetStatus) {
           return res.status(400).json({ success: false, message: 'Status must be Confirmed or Cancelled' });
@@ -659,10 +1022,11 @@ async function startServer() {
             { $set: { status: targetStatus, updatedAt: new Date() } },
             { returnDocument: 'after' },
           );
+          const [data] = await enrichAppointments([updated?.value || updated]);
           return res.json({
             success: true,
             message: `Appointment ${targetStatus} successfully`,
-            data: updated?.value || updated,
+            data,
           });
         }
 
@@ -678,7 +1042,7 @@ async function startServer() {
             message: 'Forbidden: You can only cancel your own appointments',
           });
         }
-        if (targetStatus !== 'Cancelled') {
+        if (targetStatus !== 'cancelled') {
           return res.status(403).json({
             success: false,
             message: 'Customers can only cancel appointment requests',
@@ -693,18 +1057,290 @@ async function startServer() {
 
         const updated = await appointmentsCollection.findOneAndUpdate(
           { _id: new ObjectId(id) },
-          { $set: { status: 'Cancelled', updatedAt: new Date() } },
+          { $set: { status: 'cancelled', updatedAt: new Date() } },
           { returnDocument: 'after' },
         );
+        const [data] = await enrichAppointments([updated?.value || updated]);
 
         return res.json({
           success: true,
           message: 'Appointment cancelled successfully',
-          data: updated?.value || updated,
+          data,
         });
       } catch (error) {
         console.error('Error updating appointment status:', error);
         return res.status(500).json({ success: false, message: 'Failed to update appointment status' });
+      }
+    });
+
+    // Create a Stripe Checkout Session for a confirmed appointment
+    app.post('/transactions/create-checkout-session', async (req, res) => {
+      try {
+        const currentUser = await resolveRequestUser(req);
+        if (!currentUser) {
+          return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+
+        const { appointmentId } = req.body;
+        if (!appointmentId || !ObjectId.isValid(String(appointmentId))) {
+          return res.status(400).json({ success: false, message: 'Valid appointment ID is required' });
+        }
+
+        const appointment = await appointmentsCollection.findOne({
+          _id: new ObjectId(String(appointmentId)),
+        });
+        if (!appointment) {
+          return res.status(404).json({ success: false, message: 'Appointment not found' });
+        }
+
+        const userIdStr = String(currentUser._id || currentUser.id || '');
+        const userEmailStr = String(currentUser.email || '').toLowerCase();
+        const isOwner =
+          (userIdStr && String(appointment.customerId) === userIdStr) ||
+          (userEmailStr &&
+            String(appointment.customerEmail || '').toLowerCase() === userEmailStr);
+
+        if (!isOwner) {
+          return res.status(403).json({
+            success: false,
+            message: 'Not authorized to pay for this appointment',
+          });
+        }
+
+        if (normalizeStatus(appointment.status, 'pending') !== 'confirmed') {
+          return res.status(400).json({
+            success: false,
+            message: 'Only confirmed appointments can be paid for',
+          });
+        }
+        if (normalizeStatus(appointment.paymentStatus, 'unpaid') === 'paid') {
+          return res.status(400).json({
+            success: false,
+            message: 'This appointment has already been paid for',
+          });
+        }
+
+        const service = await servicesCollection.findOne({
+          _id: { $in: idVariants([appointment.serviceId]) },
+        });
+        const serviceName =
+          appointment.serviceName || service?.serviceName || 'Salon Service Appointment';
+        const amount = Number(appointment.servicePrice || service?.price || 0);
+
+        if (!Number.isFinite(amount) || amount <= 0) {
+          return res.status(400).json({
+            success: false,
+            message: 'Appointment price is invalid',
+          });
+        }
+
+        const clientUrl = (process.env.CLIENT_URL || 'http://localhost:3000').replace(/\/+$/, '');
+        const stripe = getStripeClient();
+        const serviceImage = service?.image;
+        const validImages =
+          serviceImage && /^https?:\/\//i.test(serviceImage) && serviceImage.length <= 2000
+            ? [serviceImage]
+            : [];
+
+        const session = await stripe.checkout.sessions.create({
+          mode: 'payment',
+          customer_email: currentUser.email || undefined,
+          line_items: [
+            {
+              price_data: {
+                currency: 'bdt',
+                product_data: {
+                  name: serviceName,
+                  description: `Appointment on ${appointment.appointmentDate} at ${appointment.timeSlot}`,
+                  images: validImages,
+                },
+                unit_amount: Math.round(amount * 100),
+              },
+              quantity: 1,
+            },
+          ],
+          metadata: {
+            appointmentId: String(appointment._id),
+            customerId: userIdStr,
+            serviceName,
+            appointmentDate: String(appointment.appointmentDate || ''),
+            timeSlot: String(appointment.timeSlot || ''),
+          },
+          success_url: `${clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}&appointment_id=${appointment._id}`,
+          cancel_url: `${clientUrl}/payment/cancel?appointment_id=${appointment._id}`,
+        });
+
+        return res.json({ success: true, url: session.url, sessionId: session.id });
+      } catch (error) {
+        console.error('Error creating checkout session:', error);
+        return res.status(500).json({
+          success: false,
+          message: error.message || 'Failed to create payment session',
+        });
+      }
+    });
+
+    // Verify a completed Stripe Checkout Session and record the transaction
+    app.post('/transactions/checkout-verify', async (req, res) => {
+      try {
+        const currentUser = await resolveRequestUser(req);
+        if (!currentUser) {
+          return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+
+        const { sessionId } = req.body;
+        if (!sessionId) {
+          return res.status(400).json({ success: false, message: 'Session ID is required' });
+        }
+
+        const stripe = getStripeClient();
+        const session = await stripe.checkout.sessions.retrieve(String(sessionId), {
+          expand: ['line_items', 'payment_intent'],
+        });
+
+        const role = String(currentUser.role || 'customer').toLowerCase();
+        const currentUserId = String(currentUser._id || currentUser.id || '');
+        if (
+          role !== 'admin' &&
+          session.metadata?.customerId &&
+          session.metadata.customerId !== currentUserId
+        ) {
+          return res.status(403).json({
+            success: false,
+            message: 'This payment session does not belong to your account',
+          });
+        }
+
+        if (session.status !== 'complete' || session.payment_status !== 'paid') {
+          return res.status(400).json({
+            success: false,
+            message: 'Payment has not been completed yet',
+          });
+        }
+
+        const appointmentId = session.metadata?.appointmentId;
+        if (!appointmentId || !ObjectId.isValid(String(appointmentId))) {
+          return res.status(400).json({
+            success: false,
+            message: 'Missing or invalid appointment metadata on Stripe session',
+          });
+        }
+
+        const customerId = session.metadata?.customerId || currentUserId;
+        const customerIdValue = ObjectId.isValid(String(customerId))
+          ? new ObjectId(String(customerId))
+          : String(customerId);
+
+        await appointmentsCollection.updateOne(
+          { _id: new ObjectId(String(appointmentId)) },
+          { $set: { paymentStatus: 'paid', updatedAt: new Date() } },
+        );
+
+        await transactionsCollection.updateOne(
+          { stripeSessionId: String(sessionId) },
+          {
+            $set: {
+              appointmentId: new ObjectId(String(appointmentId)),
+              customerId: customerIdValue,
+              amount: Number(session.amount_total || 0) / 100,
+              currency: String(session.currency || 'bdt').toLowerCase(),
+              stripeSessionId: String(sessionId),
+              status: 'paid',
+              updatedAt: new Date(),
+            },
+            $setOnInsert: { createdAt: new Date() },
+          },
+          { upsert: true },
+        );
+
+        const transaction = await transactionsCollection.findOne({
+          stripeSessionId: String(sessionId),
+        });
+        const [data] = await enrichTransactions([transaction]);
+
+        return res.json({
+          success: true,
+          message: 'Payment verified and recorded successfully',
+          data,
+          receipt: buildReceipt(session, data),
+        });
+      } catch (error) {
+        console.error('Error verifying checkout session:', error);
+        return res.status(500).json({
+          success: false,
+          message: error.message || 'Failed to verify payment',
+        });
+      }
+    });
+
+    // Admin: all transactions
+    app.get('/transactions/admin/all', requireAdmin, async (_req, res) => {
+      try {
+        const transactions = await transactionsCollection
+          .find({})
+          .sort({ createdAt: -1 })
+          .toArray();
+        const data = await enrichTransactions(transactions);
+        return res.json({ success: true, count: data.length, data });
+      } catch (error) {
+        console.error('Error fetching transactions:', error);
+        return res.status(500).json({ success: false, message: 'Failed to load transactions' });
+      }
+    });
+
+    // Customer: own transaction history
+    app.get('/transactions/my', async (req, res) => {
+      try {
+        const currentUser = await resolveRequestUser(req);
+        if (!currentUser) {
+          return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+
+        const transactions = await transactionsCollection
+          .find({
+            customerId: {
+              $in: idVariants([currentUser._id, currentUser.id]),
+            },
+          })
+          .sort({ createdAt: -1 })
+          .toArray();
+        const data = await enrichTransactions(transactions);
+        return res.json({ success: true, count: data.length, data });
+      } catch (error) {
+        console.error('Error fetching customer transactions:', error);
+        return res.status(500).json({ success: false, message: 'Failed to load transactions' });
+      }
+    });
+
+    // Get a transaction by Stripe session ID
+    app.get('/transactions/session/:sessionId', async (req, res) => {
+      try {
+        const currentUser = await resolveRequestUser(req);
+        if (!currentUser) {
+          return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+
+        const transaction = await transactionsCollection.findOne({
+          stripeSessionId: String(req.params.sessionId),
+        });
+        if (!transaction) {
+          return res.status(404).json({ success: false, message: 'Transaction not found' });
+        }
+
+        const role = String(currentUser.role || 'customer').toLowerCase();
+        const currentUserId = String(currentUser._id || currentUser.id || '');
+        if (role !== 'admin' && String(transaction.customerId) !== currentUserId) {
+          return res.status(403).json({
+            success: false,
+            message: 'Not authorized to view this transaction',
+          });
+        }
+
+        const [data] = await enrichTransactions([transaction]);
+        return res.json({ success: true, data, receipt: buildReceipt(null, data) });
+      } catch (error) {
+        console.error('Error fetching transaction:', error);
+        return res.status(500).json({ success: false, message: 'Failed to load transaction' });
       }
     });
 
