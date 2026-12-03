@@ -2,18 +2,29 @@ import express from 'express';
 import { ObjectId } from 'mongodb';
 import { requireAdmin } from '../middleware/authMiddleware.js';
 import { getCollections } from '../db/collections.js';
-import { isValidHttpUrl, removeLocalUploadIfExists, upload } from '../utils/upload.js';
+import { isValidHttpUrl, removeLocalUploadIfExists } from '../utils/upload.js';
 
 const router = express.Router();
 
 // Get all services
-router.get('/services', async (req, res) => {
+async function listServices(req, res) {
   const { servicesCollection } = getCollections();
   try {
     const { search, category, sort, includeInactive } = req.query;
     const query = {};
 
-    if (includeInactive !== 'true') query.status = 'active';
+    // Inactive services are only visible to admins.
+    if (includeInactive === 'true') {
+      if (String(req.user?.role || '').toLowerCase() !== 'admin') {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Only Admin can view inactive services',
+        });
+      }
+    } else {
+      query.status = 'active';
+    }
+
     if (category && category !== 'All') query.category = String(category);
     if (search && String(search).trim()) {
       query.serviceName = { $regex: String(search).trim(), $options: 'i' };
@@ -29,7 +40,9 @@ router.get('/services', async (req, res) => {
     console.error('Error fetching services:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch services' });
   }
-});
+}
+
+router.get('/services', listServices);
 
 // Get single service by ID
 router.get('/services/:id', async (req, res) => {
@@ -53,7 +66,7 @@ router.get('/services/:id', async (req, res) => {
 });
 
 // Create service (Admin only)
-router.post('/services', requireAdmin, upload.single('image'), async (req, res) => {
+router.post('/services', requireAdmin, async (req, res) => {
   const { servicesCollection } = getCollections();
   try {
     const { serviceName, category, description, price, duration, status, image } = req.body;
@@ -76,15 +89,10 @@ router.post('/services', requireAdmin, upload.single('image'), async (req, res) 
       return res.status(400).json({ success: false, message: 'Duration must be a positive number' });
     }
 
-    let finalImageUrl = '';
-    if (req.file) {
-      finalImageUrl = `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}`;
-    } else if (isValidHttpUrl(image)) {
-      finalImageUrl = String(image).trim();
-    } else {
+    if (!isValidHttpUrl(image)) {
       return res
         .status(400)
-        .json({ success: false, message: 'Valid service image URL or file is required' });
+        .json({ success: false, message: 'Valid service image URL is required' });
     }
 
     const newService = {
@@ -93,7 +101,7 @@ router.post('/services', requireAdmin, upload.single('image'), async (req, res) 
       description: String(description).trim(),
       price: numericPrice,
       duration: numericDuration,
-      image: finalImageUrl,
+      image: String(image).trim(),
       status: status === 'inactive' ? 'inactive' : 'active',
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -108,7 +116,7 @@ router.post('/services', requireAdmin, upload.single('image'), async (req, res) 
 });
 
 // Update service (Admin only)
-router.patch('/services/:id', requireAdmin, upload.single('image'), async (req, res) => {
+router.patch('/services/:id', requireAdmin, async (req, res) => {
   const { servicesCollection } = getCollections();
   try {
     const { id } = req.params;
@@ -161,10 +169,7 @@ router.patch('/services/:id', requireAdmin, upload.single('image'), async (req, 
     if (status !== undefined) {
       updateFields.status = status === 'inactive' ? 'inactive' : 'active';
     }
-    if (req.file) {
-      updateFields.image = `${req.protocol}://${req.get('host')}/uploads/${req.file.filename}`;
-      removeLocalUploadIfExists(existingService.image);
-    } else if (image !== undefined) {
+    if (image !== undefined) {
       if (!isValidHttpUrl(image)) {
         return res.status(400).json({ success: false, message: 'Invalid service image URL' });
       }
