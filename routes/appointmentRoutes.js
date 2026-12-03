@@ -141,7 +141,6 @@ router.post('/appointments', async (req, res) => {
     const cleanSlot = String(timeSlot).trim();
 
     const duplicateActive = await appointmentsCollection.findOne({
-      serviceId: { $in: [serviceObjId, String(service._id)] },
       appointmentDate: cleanDate,
       timeSlot: cleanSlot,
       status: { $in: ['Pending', 'Confirmed', 'pending', 'confirmed'] },
@@ -150,7 +149,7 @@ router.post('/appointments', async (req, res) => {
     if (duplicateActive) {
       return res.status(409).json({
         success: false,
-        message: 'This date and time slot is already booked for this service',
+        message: 'This date and time slot is already booked',
       });
     }
 
