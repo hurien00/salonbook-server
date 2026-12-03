@@ -10,7 +10,7 @@ import { isValidHttpUrl } from '../utils/upload.js';
 
 const router = express.Router();
 
-router.get('/user', async (_req, res) => {
+router.get('/user', requireAdmin, async (_req, res) => {
   const { usersCollection } = getCollections();
   try {
     const result = await usersCollection.find({}).toArray();
