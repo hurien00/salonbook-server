@@ -1,15 +1,28 @@
 {
   "name": "salonbook-server",
   "version": "1.0.0",
-  "description": "",
+  "description": "REST API and Stripe webhook service for SalonBook, a role-based salon appointment booking platform.",
   "main": "index.js",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "nodemon index.js",
+    "start": "node index.js",
+    "seed:admin": "node scripts/seed-admin.mjs",
+    "test": "echo \"No automated tests configured\" && exit 0"
   },
-  "keywords": [],
+  "keywords": [
+    "salon",
+    "booking",
+    "express",
+    "mongodb",
+    "better-auth",
+    "stripe"
+  ],
   "author": "",
   "license": "ISC",
-  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
     "@better-auth/mongo-adapter": "1.7.25",
     "better-auth": "1.7.25",
@@ -17,7 +30,9 @@
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "mongodb": "^7.9.0",
-    "multer": "^2.5.0",
     "stripe": "^23.2.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.10"
   }
 }

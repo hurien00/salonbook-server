@@ -1,5 +1,3 @@
-import multer from 'multer';
-
 // 404 Route Not Found Handler
 export function notFound(req, _res, next) {
   const error = new Error(`Resource not found - ${req.originalUrl}`);
@@ -19,9 +17,7 @@ export function errorHandler(err, _req, res, next) {
     (res.statusCode && res.statusCode !== 200 ? res.statusCode : 500);
   let message = err.message || 'Internal server error';
 
-  if (err instanceof multer.MulterError) {
-    statusCode = 400;
-  } else if (err.name === 'BSONError' || err.name === 'BSONTypeError') {
+  if (err.name === 'BSONError' || err.name === 'BSONTypeError') {
     statusCode = 400;
     message = 'Invalid ID format';
   } else if (err.code === 11000) {

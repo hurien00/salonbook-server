@@ -1,0 +1,6 @@
+{
+  "watch": ["index.js", "db", "middleware", "routes", "utils"],
+  "ext": "js,json",
+  "ignore": ["uploads", "node_modules", "**/*.mjs"],
+  "delay": 1000
+}
