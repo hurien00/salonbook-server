@@ -1,54 +1,236 @@
-# SalonBook — Server Side
+# SalonBook - Server API
 
-Backend REST API and payment webhook service for **SalonBook**, a role-based salon appointment booking platform built with Node.js, Express.js, MongoDB, JWT/Better Auth integration, and Stripe
+REST API and Stripe webhook service for **SalonBook**, a role-based salon appointment booking platform. The API handles services, appointments, payments, users, and admin operations, and it verifies every protected request against Better Auth sessions or signed JWTs.
 
+- Client repository: <https://github.com/hurien00/salonbook-client>
+- Server repository: <https://github.com/hurien00/salonbook-server>
+- Local client: <http://localhost:3000>
+- Local API: <http://localhost:5000>
 
+> Deployment note: the client and API URLs are environment-driven. Set `CLIENT_URL`, `BETTER_AUTH_URL`, and the client's `NEXT_PUBLIC_API_URL` / `API_PROXY_TARGET` to your deployed hosts (for example a Vercel frontend and a Render API). The client proxies API calls through a same-origin `/server-api` rewrite so cookies and Bearer auth work across domains.
 
-## Important Features
+## Tech Stack
 
-- **Role-Based Access & Security:** Server-side JWT/authentication verification and role checks on protected endpoints, preventing unauthorized role access, blocked user access, or cross-user modifications
-- **Salon Services Management:** Endpoints for fetching active services (with search by name, category filtering, and price sorting) plus admin create, update, delete, and active/inactive status endpoints
-- **Appointment Booking & Lifecycle:** Customer appointment creation (`pending` status, `unpaid` payment status, duplicate active slot prevention, and active-service checks), customer cancellation of own pending requests, and admin confirmation or cancellation
-- **Stripe Checkout & Verified Webhooks:** Creates Stripe Checkout sessions for confirmed appointments and updates payment status to `paid` while recording transactions only after verified Stripe webhook events
-- **User & Transaction Monitoring:** Admin endpoints to list users, block/unblock accounts, and view payment transactions without manual payment status overrides
+- **Runtime:** Node.js 20+ (ES modules)
+- **Framework:** Express 5
+- **Database:** MongoDB (official `mongodb` driver - no ODM)
+- **Auth:** Better Auth with the JWT plugin
+- **Payments:** Stripe Checkout and signed webhooks
+- **Dev tooling:** nodemon
 
-## Technology Stack
+## Features
 
-- **Runtime & Framework:** Node.js, Express.js
-- **Language:**  JavaScript
-- **Database:** MongoDB (with Mongoose / MongoDB driver)
-- **Authentication & Authorization:** Better Auth & JWT verification middleware
-- **Payments:** Stripe Checkout & Webhooks
-- **API Style:** REST API
+### Authentication and authorization
 
-## Authentication (Better Auth JWT + Bearer middleware)
+- Better Auth owns sign-up, sign-in, Google OAuth, sessions, and JWT issuance.
+- The API verifies either an `Authorization: Bearer <jwt>` token or the Better Auth session cookie on every request.
+- Users are re-read from MongoDB after token verification, so role changes and blocked accounts take effect immediately.
+- `protect` requires a valid session; `requireAdmin` additionally requires `role: "admin"`.
+- Blocked users (`isBlocked: true`) are rejected globally with `403`.
 
-Protected API routes accept either of these credentials:
+### Services
 
-- `Authorization: Bearer <jwt>` — a short-lived token issued by the Next.js Better Auth server at `GET /api/auth/token`.
-- The Better Auth session cookie, used as a same-domain fallback.
+- Public listing of active services with search, category filter, and price sorting.
+- Inactive services are only visible when an admin requests `includeInactive=true`.
+- Admin create, update, and delete. Images are uploaded to ImgBB by the client and stored as URLs; the API validates that the value is a valid HTTP(S) URL.
 
-The Express server registers Better Auth's `jwt()` plugin and verifies tokens with `auth.api.verifyJWT`. After verification the user is re-read from MongoDB, so role changes and blocked accounts take effect immediately instead of relying on stale token claims. `requireAdmin` and the existing route-level ownership checks still run after authentication.
+### Appointments
 
-The client calls `GET /api/auth/token` through `lib/auth-client.ts`, caches the token in memory, and sends it from `lib/api.tsx`. A `401` triggers one token refresh and retry.
+- Customers request appointments for active services.
+- A date + time slot can only be booked once globally (across all services) while a `Pending` or `Confirmed` appointment exists.
+- Customers can cancel their own pending appointments.
+- Admins can confirm or cancel appointments and see all bookings.
 
-### JWT environment variables
+### Payments
 
-Both the client and server must use the same values:
+- Stripe Checkout sessions are created for confirmed, unpaid appointments.
+- Transactions are written only from verified Stripe webhook events (`checkout.session.completed`, `checkout.session.async_payment_succeeded`, failed/expired events).
+- Transactions store `amount`, `currency`, `status`, and the Stripe session id.
 
-| Variable | Default | Purpose |
+### Users and admin tools
+
+- Admin-only listing of users, blocking/unblocking, and transaction reporting.
+- Profile updates (name, phone, image URL) for the signed-in user.
+
+## Authentication Model
+
+Better Auth runs in the Next.js client at `/api/auth`. The Express API registers the same Better Auth configuration with the `jwt()` plugin and verifies tokens through `auth.api.verifyJWT`.
+
+| Credential | Source | Use |
 | --- | --- | --- |
-| `BETTER_AUTH_SECRET` | — | Shared Better Auth signing secret |
-| `BETTER_AUTH_URL` | `http://localhost:3000` | Public auth server origin (Next.js app) |
-| `JWT_ISSUER` | `salonbook` | JWT `iss` claim |
-| `JWT_AUDIENCE` | `salonbook-api` | JWT `aud` claim |
-| `JWT_EXPIRATION` | `15m` | Access-token lifetime |
+| `Authorization: Bearer <jwt>` | Better Auth JWT plugin (`set-auth-jwt`) | Primary API auth, works across domains |
+| Better Auth session cookie | Next.js auth server | Same-domain fallback |
 
-`BETTER_AUTH_DB_URI` (or `DB_USER`/`DB_PASSWORD`) must point to the same `salonbookdb` database as the client so the API can read the `jwks` signing keys and user records.
+The client caches the JWT in memory, sends it with every API request, and retries once after refreshing on `401`. There is no separate hand-written JWT signing layer; Better Auth is the JWT issuer and the API middleware is the verifier. Both sides must share `BETTER_AUTH_SECRET`, `JWT_ISSUER`, `JWT_AUDIENCE`, and `JWT_EXPIRATION`.
 
-## Installation Instructions
+## Environment Variables
 
-1. Clone the server repository:
+Copy `.env.example` to `.env` and fill in the values.
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `PORT` | No | API port. Default `5000`. |
+| `NODE_ENV` | No | `development` or `production`. |
+| `CLIENT_URL` | Yes | Public client origin used for CORS. |
+| `BETTER_AUTH_DB_URI` | Yes | MongoDB connection string shared with the client. Single source of the DB URI. |
+| `BETTER_AUTH_URL` | Yes | Public Better Auth origin (the Next.js app). |
+| `BETTER_AUTH_SECRET` | Yes | Shared Better Auth secret. Must match the client. |
+| `JWT_ISSUER` | No | JWT `iss` claim. Default `salonbook`. |
+| `JWT_AUDIENCE` | No | JWT `aud` claim. Default `salonbook-api`. |
+| `JWT_EXPIRATION` | No | Access-token lifetime. Default `15m`. |
+| `STRIPE_SECRET_KEY` | Yes | Stripe secret key. |
+| `STRIPE_WEBHOOK_SECRET` | Yes | Stripe webhook signing secret. |
+| `ADMIN_NAME` | No | Name used by the admin seed script. |
+| `ADMIN_EMAIL` | No | Admin email. Default `admin@salonbook.com`. |
+| `ADMIN_PASSWORD` | No | Admin password. Default `Admin@12345`. |
+
+`DB_USER` and `DB_PASSWORD` are no longer used. The API connects with `BETTER_AUTH_DB_URI` only.
+
+## Local Setup
+
+1. Clone the repository and install dependencies:
+
    ```bash
-   git clone YOUR_SERVER_REPO_URL
-   cd <server-project-folder>
+   git clone https://github.com/hurien00/salonbook-server.git
+   cd salonbook-server
+   npm install
+   ```
+
+2. Create the environment file:
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   Set `BETTER_AUTH_DB_URI`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `CLIENT_URL`, and the Stripe keys. Use the same database and auth secret as the client app.
+
+3. Seed the evaluation admin:
+
+   ```bash
+   npm run seed:admin
+   ```
+
+   The script creates the Better Auth account if needed, promotes it to `admin`, and clears any block flag.
+
+4. Start the API:
+
+   ```bash
+   npm run dev
+   ```
+
+   The API listens on `http://localhost:5000`. Health check: `GET /api/health`.
+
+## Evaluation Admin Credentials
+
+| Field | Value |
+| --- | --- |
+| Email | `admin@salonbook.com` |
+| Password | `Admin@12345` |
+| Role | `admin` |
+
+Sign in through the client at `/signin`; admins are redirected to `/dashboard/admin`. To recreate or reset the account, run `npm run seed:admin` (change `ADMIN_PASSWORD` first if you want a different password).
+
+## API Reference
+
+All responses are JSON. Protected routes accept a Bearer JWT or a session cookie.
+
+### Health
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/health` | Public | Health check. |
+
+### Users
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/user` | Admin | List users. |
+| `GET` | `/users` | Admin | List users with filters. |
+| `GET` | `/users/:id` | Admin | Get one user. |
+| `PUT` | `/auth/profile` | Signed in | Update own name, phone, or image URL. |
+| `PATCH` | `/users/:id/block` | Admin | Toggle block/unblock for a user. |
+
+### Services
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/services` | Public | List active services. Supports `search`, `category`, `sort=price_asc|price_desc`. |
+| `POST` | `/services` | Admin | Create a service. Requires a valid `image` URL. |
+| `PATCH` | `/services/:id` | Admin | Update a service. Optional `image` URL. |
+| `DELETE` | `/services/:id` | Admin | Delete a service. |
+
+### Appointments
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `POST` | `/appointments` | Signed in | Request an appointment. |
+| `GET` | `/appointments` | Signed in | Admin gets all; customers get their own. |
+| `GET` | `/appointments/stats/customer` | Signed in | Customer dashboard statistics. |
+| `GET` | `/appointments/stats/admin` | Admin | Admin dashboard statistics. |
+| `GET` | `/appointments/admin/all` | Admin | List all appointments. |
+| `PATCH` | `/appointments/:id/confirm` | Admin | Confirm a pending appointment. |
+| `PATCH` | `/appointments/:id/admin-cancel` | Admin | Cancel an appointment. |
+| `PATCH` | `/appointments/:id/status` | Signed in | Customers cancel their own pending appointment; admins confirm/cancel. |
+
+### Payments and transactions
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `POST` | `/transactions/create-checkout-session` | Signed in | Create a Stripe Checkout session for a confirmed appointment. |
+| `POST` | `/transactions/checkout-verify` | Signed in | Verify a returned Checkout session. |
+| `GET` | `/transactions/my` | Signed in | List own transactions. |
+| `GET` | `/transactions/session/:sessionId` | Signed in | Get a transaction by Stripe session id. |
+| `GET` | `/transactions/admin/all` | Admin | List all transactions with currency. |
+| `POST` | `/webhooks/stripe` | Stripe signature | Stripe webhook endpoint. |
+
+## Project Structure
+
+```
+.
+|-- db/
+|   |-- collections.js      # Shared MongoDB collection handles
+|   `-- uri.js              # BETTER_AUTH_DB_URI loader
+|-- middleware/
+|   |-- authMiddleware.js   # Better Auth + JWT verification
+|   `-- errorMiddleware.js  # 404 and global error handling
+|-- routes/
+|   |-- appointmentRoutes.js
+|   |-- serviceRoutes.js
+|   |-- transactionRoutes.js
+|   |-- userRoutes.js
+|   `-- webhookRoutes.js
+|-- scripts/
+|   `-- seed-admin.mjs      # Admin account seeding
+|-- utils/
+|   |-- appointmentHelpers.js
+|   |-- stripe.js
+|   `-- upload.js
+|-- index.js                # App bootstrap
+`-- .env.example
+```
+
+## Deployment Notes
+
+- **Database and auth:** point the deployed client and API at the same `BETTER_AUTH_DB_URI` and share one `BETTER_AUTH_SECRET`. The JWT issuer and audience must match on both sides.
+- **Cross-domain cookies:** the client rewrites `/server-api/*` to the deployed API through `next.config.ts`. Browser requests stay same-origin, so Better Auth cookies are not dropped by third-party cookie rules, while API calls still use Bearer JWTs.
+- **CORS:** set `CLIENT_URL` to the deployed client origin. `NODE_ENV=production` removes the permissive development fallback.
+- **Stripe webhooks:** register `https://<api-host>/webhooks/stripe` (or `/api/webhooks/stripe`) in the Stripe dashboard and set `STRIPE_WEBHOOK_SECRET`.
+- **Images:** service and profile images are uploaded to ImgBB by the client. The API only stores and validates URLs, so no persistent local disk is required.
+
+## Scripts
+
+| Script | Description |
+| --- | --- |
+| `npm run dev` | Start with nodemon. |
+| `npm start` | Start with Node. |
+| `npm run seed:admin` | Create or promote the admin account. |
+| `npm test` | Placeholder test command. |
+
+## Security Notes
+
+- Admin-only routes use `requireAdmin`; public listing never exposes inactive services.
+- `GET /user` is admin-only and `includeInactive` is rejected for non-admins.
+- Blocked accounts are rejected before route handlers run.
+- Appointment ownership is checked for customer reads and cancellations.
+- Stripe webhook signatures are verified before any transaction is recorded.
+- Local `uploads/` remains available only for legacy images created before ImgBB was adopted.
