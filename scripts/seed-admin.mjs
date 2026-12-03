@@ -17,6 +17,7 @@ async function main() {
     const users = db.collection('user');
 
     const existing = await users.findOne({ email: ADMIN_EMAIL });
+    let created = false;
 
     if (!existing) {
       const auth = await getAuth();
@@ -32,6 +33,7 @@ async function main() {
         throw new Error('Better Auth did not return a user id for the seeded admin');
       }
 
+      created = true;
       console.log(`Created auth user ${ADMIN_EMAIL}`);
     } else {
       console.log(`Auth user ${ADMIN_EMAIL} already exists; ensuring admin role`);
@@ -47,7 +49,11 @@ async function main() {
     }
 
     console.log(`Admin ready: ${ADMIN_EMAIL}`);
-    console.log(`Password: ${ADMIN_PASSWORD}`);
+    if (created) {
+      console.log(`Password: ${ADMIN_PASSWORD}`);
+    } else {
+      console.log('Existing password left unchanged.');
+    }
     console.log('Sign in at /signin, then open /dashboard/admin');
   } finally {
     await client.close();

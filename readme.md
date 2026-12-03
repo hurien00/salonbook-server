@@ -128,7 +128,7 @@ Copy `.env.example` to `.env` and fill in the values.
 | Password | `Admin@12345` |
 | Role | `admin` |
 
-Sign in through the client at `/signin`; admins are redirected to `/dashboard/admin`. To recreate or reset the account, run `npm run seed:admin` (change `ADMIN_PASSWORD` first if you want a different password).
+Sign in through the client at `/signin`; admins are redirected to `/dashboard/admin`. `npm run seed:admin` is idempotent: it creates the account when missing and always ensures the `admin` role and unblocked state. It does not overwrite an existing password. To reset the password, remove the Better Auth user for `admin@salonbook.com` and run the seed again, or set a different `ADMIN_EMAIL`.
 
 ## API Reference
 
