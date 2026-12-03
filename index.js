@@ -5,6 +5,7 @@ import { MongoClient } from 'mongodb';
 import { attachSession } from './middleware/authMiddleware.js';
 import { errorHandler, notFound } from './middleware/errorMiddleware.js';
 import { initCollections } from './db/collections.js';
+import { getMongoUri } from './db/uri.js';
 import { uploadDir } from './utils/upload.js';
 import userRoutes from './routes/userRoutes.js';
 import serviceRoutes from './routes/serviceRoutes.js';
@@ -38,11 +39,6 @@ app.use(
   }),
 );
 
-// Stripe webhooks must receive the raw request body so the signature can be verified.
-// This route must be registered before express.json(), otherwise the body is parsed
-// and Stripe's signature verification will fail.
-// Accept both paths so local `stripe listen --forward-to .../api/webhooks/stripe`
-// and dashboard webhooks configured at either URL are handled.
 app.use(
   ['/webhooks/stripe', '/api/webhooks/stripe'],
   express.raw({ type: 'application/json', limit: '1mb' }),
@@ -54,16 +50,13 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 app.use('/uploads', express.static(uploadDir));
 
-const dbUser = process.env.DB_USER;
-const dbPassword = process.env.DB_PASSWORD;
-
-if (!dbUser || !dbPassword) {
-  console.error('Missing DB_USER or DB_PASSWORD in environment variables');
+let client;
+try {
+  client = new MongoClient(getMongoUri());
+} catch (error) {
+  console.error(error.message);
   process.exit(1);
 }
-
-const uri = `mongodb+srv://${encodeURIComponent(dbUser)}:${encodeURIComponent(dbPassword)}@cluster0.93riodr.mongodb.net/?retryWrites=true&w=majority`;
-const client = new MongoClient(uri);
 
 export async function connectToMongoDB() {
   await client.connect();
@@ -99,7 +92,6 @@ async function startServer() {
     app.use(appointmentRoutes);
     app.use(transactionRoutes);
 
-    // 404 fallback, then the global error handler.
     app.use(notFound);
     app.use(errorHandler);
 
