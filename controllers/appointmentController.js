@@ -77,6 +77,12 @@ export const updateAppointmentStatus = async (req, res) => {
       if (!['Confirmed', 'Cancelled'].includes(status)) {
         return res.status(400).json({ success: false, message: 'Invalid status' });
       }
+      if (status === 'Confirmed' && String(appointment.status).toLowerCase() !== 'pending') {
+        return res.status(400).json({
+          success: false,
+          message: 'Only pending appointments can be confirmed',
+        });
+      }
       appointment.status = status;
       await appointment.save();
       return res.json({ success: true, data: appointment });

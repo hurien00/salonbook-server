@@ -7,6 +7,10 @@ import { MongoClient, ObjectId } from 'mongodb';
 import multer from 'multer';
 import fs from 'fs';
 import Stripe from 'stripe';
+import {
+  getSessionUser as resolveRequestUser,
+  requireAdmin,
+} from './middleware/authMiddleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -430,64 +434,6 @@ async function handleStripeWebhook(req, res) {
   }
 }
 
-async function resolveRequestUser(req) {
-  const userId = req.headers['x-user-id'] ? String(req.headers['x-user-id']).trim() : null;
-  const userEmail = req.headers['x-user-email']
-    ? String(req.headers['x-user-email']).trim().toLowerCase()
-    : null;
-  const headerRole = req.headers['x-user-role']
-    ? String(req.headers['x-user-role']).trim().toLowerCase()
-    : null;
-
-  if (usersCollection && (userId || userEmail)) {
-    const orConditions = [];
-    if (userId) {
-      orConditions.push({ _id: userId }, { id: userId });
-      if (ObjectId.isValid(userId)) orConditions.push({ _id: new ObjectId(userId) });
-    }
-    if (userEmail) orConditions.push({ email: userEmail });
-
-    if (orConditions.length > 0) {
-      const dbUserDoc = await usersCollection.findOne({ $or: orConditions });
-      if (dbUserDoc) {
-        return { ...dbUserDoc, role: dbUserDoc.role || headerRole || 'customer' };
-      }
-    }
-  }
-
-  if (req.user) return req.user;
-  if ((userId || userEmail) && headerRole) {
-    return { _id: userId || userEmail, email: userEmail || '', role: headerRole };
-  }
-
-  return null;
-}
-
-async function requireAdmin(req, res, next) {
-  try {
-    const currentUser = await resolveRequestUser(req);
-    if (currentUser && String(currentUser.role || '').toLowerCase() === 'admin') {
-      req.user = currentUser;
-      return next();
-    }
-
-    const headerRole = req.headers['x-user-role']
-      ? String(req.headers['x-user-role']).toLowerCase()
-      : null;
-    if (headerRole === 'admin' && process.env.NODE_ENV !== 'production') {
-      return next();
-    }
-
-    return res.status(403).json({
-      success: false,
-      message: 'Forbidden: Only Admin can perform this action',
-    });
-  } catch (error) {
-    console.error('Admin verification error:', error);
-    return res.status(500).json({ success: false, message: 'Failed to verify admin role' });
-  }
-}
-
 async function startServer() {
   try {
     const connectedClient = await connectToMongoDB();
@@ -680,7 +626,7 @@ async function startServer() {
     });
 
     // Admin overview KPI stats
-    app.get('/appointments/stats/admin', async (_req, res) => {
+    app.get('/appointments/stats/admin', requireAdmin, async (_req, res) => {
       try {
         const [
           totalCustomers,
@@ -1088,19 +1034,30 @@ async function startServer() {
         if (!appointment) {
           return res.status(404).json({ success: false, message: 'Appointment not found' });
         }
-        if (normalizeStatus(appointment.status, 'pending') === 'cancelled') {
+        if (normalizeStatus(appointment.status, 'pending') !== 'pending') {
           return res.status(400).json({
             success: false,
-            message: 'Cancelled appointments cannot be confirmed',
+            message: 'Only pending appointments can be confirmed',
           });
         }
 
+        // Conditional update prevents a concurrent request from confirming twice.
         const updated = await appointmentsCollection.findOneAndUpdate(
-          { _id: new ObjectId(id) },
+          {
+            _id: new ObjectId(id),
+            status: { $in: ['pending', 'Pending'] },
+          },
           { $set: { status: 'confirmed', updatedAt: new Date() } },
           { returnDocument: 'after' },
         );
-        const [data] = await enrichAppointments([updated?.value || updated]);
+        const updatedAppointment = updated?.value || updated;
+        if (!updatedAppointment) {
+          return res.status(400).json({
+            success: false,
+            message: 'Only pending appointments can be confirmed',
+          });
+        }
+        const [data] = await enrichAppointments([updatedAppointment]);
 
         return res.json({
           success: true,
@@ -1173,12 +1130,35 @@ async function startServer() {
         const role = String(currentUser.role || 'customer').toLowerCase();
 
         if (role === 'admin') {
+          if (
+            targetStatus === 'confirmed' &&
+            normalizeStatus(appointment.status, 'pending') !== 'pending'
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: 'Only pending appointments can be confirmed',
+            });
+          }
+
+          const filter = { _id: new ObjectId(id) };
+          if (targetStatus === 'confirmed') {
+            // Conditional update prevents a concurrent request from confirming twice.
+            filter.status = { $in: ['pending', 'Pending'] };
+          }
+
           const updated = await appointmentsCollection.findOneAndUpdate(
-            { _id: new ObjectId(id) },
+            filter,
             { $set: { status: targetStatus, updatedAt: new Date() } },
             { returnDocument: 'after' },
           );
-          const [data] = await enrichAppointments([updated?.value || updated]);
+          const updatedAppointment = updated?.value || updated;
+          if (!updatedAppointment) {
+            return res.status(400).json({
+              success: false,
+              message: 'Only pending appointments can be confirmed',
+            });
+          }
+          const [data] = await enrichAppointments([updatedAppointment]);
           return res.json({
             success: true,
             message: `Appointment ${targetStatus} successfully`,
