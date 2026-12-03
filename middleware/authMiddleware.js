@@ -42,17 +42,35 @@ async function createAuth() {
           type: 'string',
           required: false,
           defaultValue: 'customer',
-          input: true,
+          input: false,
         },
         phone: {
           type: 'string',
           required: false,
           input: true,
         },
+        isBlocked: {
+          type: 'boolean',
+          required: false,
+          defaultValue: false,
+          input: false,
+        },
       },
     },
     emailAndPassword: {
       enabled: true,
+    },
+    databaseHooks: {
+      user: {
+        create: {
+          before: async (user) => ({
+            data: {
+              ...user,
+              role: 'customer',
+            },
+          }),
+        },
+      },
     },
     database: mongodbAdapter(database, { client: authMongoClient }),
   });
@@ -84,22 +102,71 @@ export async function getSession(req) {
   });
 }
 
-export async function getSessionUser(req) {
-  const result = await getSession(req);
-  if (!result?.user) return null;
-
+function buildSessionUser(user) {
   // Keep `_id` for the existing Mongo query helpers that expect it.
-  return { ...result.user, _id: result.user.id };
+  return { ...user, _id: user.id };
+}
+
+function isBlockedUser(user) {
+  return Boolean(user?.isBlocked);
+}
+
+export async function getSessionUser(req) {
+  if (req.user) return req.user;
+
+  const result = await getSession(req);
+  if (!result?.user || isBlockedUser(result.user)) return null;
+  return buildSessionUser(result.user);
+}
+
+/**
+ * Attach a verified session to every request when a session cookie is present.
+ * Blocked accounts are rejected before they can reach any API route.
+ */
+export async function attachSession(req, res, next) {
+  try {
+    if (req.user) {
+      if (isBlockedUser(req.user)) {
+        return res.status(403).json({ success: false, message: 'Account is blocked' });
+      }
+      return next();
+    }
+
+    const result = await getSession(req);
+    if (!result?.user) return next();
+
+    if (isBlockedUser(result.user)) {
+      return res.status(403).json({ success: false, message: 'Account is blocked' });
+    }
+
+    req.user = buildSessionUser(result.user);
+    req.session = result.session;
+    return next();
+  } catch (error) {
+    // Do not break public routes when the auth service is temporarily unavailable.
+    // Protected routes will retry verification and return an error.
+    return next();
+  }
 }
 
 export async function protect(req, res, next) {
   try {
+    if (req.user) {
+      if (isBlockedUser(req.user)) {
+        return res.status(403).json({ success: false, message: 'Account is blocked' });
+      }
+      return next();
+    }
+
     const result = await getSession(req);
     if (!result?.user) {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
+    if (isBlockedUser(result.user)) {
+      return res.status(403).json({ success: false, message: 'Account is blocked' });
+    }
 
-    req.user = { ...result.user, _id: result.user.id };
+    req.user = buildSessionUser(result.user);
     req.session = result.session;
     return next();
   } catch (error) {
@@ -113,19 +180,28 @@ export async function protect(req, res, next) {
 
 export async function requireAdmin(req, res, next) {
   try {
-    const result = await getSession(req);
-    if (!result?.user) {
-      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    if (!req.user) {
+      const result = await getSession(req);
+      if (!result?.user) {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+      if (isBlockedUser(result.user)) {
+        return res.status(403).json({ success: false, message: 'Account is blocked' });
+      }
+      req.user = buildSessionUser(result.user);
+      req.session = result.session;
     }
-    if (String(result.user.role || '').toLowerCase() !== 'admin') {
+
+    if (isBlockedUser(req.user)) {
+      return res.status(403).json({ success: false, message: 'Account is blocked' });
+    }
+    if (String(req.user.role || '').toLowerCase() !== 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Forbidden: Only Admin can perform this action',
       });
     }
 
-    req.user = { ...result.user, _id: result.user.id };
-    req.session = result.session;
     return next();
   } catch (error) {
     console.error('Session verification failed:', error);
