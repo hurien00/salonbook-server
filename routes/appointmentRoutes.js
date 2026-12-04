@@ -10,6 +10,7 @@ import {
   enrichAppointments,
   normalizeStatus,
 } from '../utils/appointmentHelpers.js';
+import { validateAppointmentSlot } from '../utils/appointmentSlots.js';
 
 const router = express.Router();
 
@@ -122,6 +123,11 @@ router.post('/appointments', async (req, res) => {
     }
     if (!timeSlot || !String(timeSlot).trim()) {
       return res.status(400).json({ success: false, message: 'Available time slot is required' });
+    }
+
+    const slotError = validateAppointmentSlot(appointmentDate, timeSlot);
+    if (slotError) {
+      return res.status(400).json({ success: false, message: slotError });
     }
 
     const serviceObjId = new ObjectId(String(serviceId));
