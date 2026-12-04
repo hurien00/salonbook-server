@@ -23,15 +23,17 @@ REST API and Stripe webhook service for **SalonBook**, a role-based salon appoin
 ### Authentication and authorization
 
 - Better Auth owns sign-up, sign-in, Google OAuth, sessions, and JWT issuance.
+- Passwords must be at least 6 characters and include one uppercase and one lowercase letter (`minPasswordLength: 6` plus the shared client validation).
 - The API verifies either an `Authorization: Bearer <jwt>` token or the Better Auth session cookie on every request.
 - Users are re-read from MongoDB after token verification, so role changes and blocked accounts take effect immediately.
 - `protect` requires a valid session; `requireAdmin` additionally requires `role: "admin"`.
-- Blocked users (`isBlocked: true`) are rejected globally with `403`.
+- Blocked users (`isBlocked: true`) are rejected globally with `403`, and Better Auth refuses to create a session for them, so blocked accounts cannot sign in at all.
 
 ### Services
 
 - Public listing of active services with search, category filter, and price sorting.
 - Inactive services are only visible when an admin requests `includeInactive=true`.
+- `GET /services/:id` requires authentication, returns `404` for inactive services to non-admins, and lets admins fetch inactive records.
 - Admin create, update, and delete. Images are uploaded to ImgBB by the client and stored as URLs; the API validates that the value is a valid HTTP(S) URL.
 
 ### Appointments
@@ -157,7 +159,7 @@ All responses are JSON. Protected routes accept a Bearer JWT or a session cookie
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/services` | Public | List active services. Supports `search`, `category`, `sort=price_asc|price_desc`. |
-| `GET` | `/services/:id` | Public | Get a single service by id. |
+| `GET` | `/services/:id` | Signed in | Get a single active service. Inactive services are admin-only. |
 | `POST` | `/services` | Admin | Create a service. Requires a valid `image` URL. |
 | `PATCH` | `/services/:id` | Admin | Update a service. Optional `image` URL. |
 | `DELETE` | `/services/:id` | Admin | Delete a service. |
@@ -269,7 +271,8 @@ The repository ships with `render.yaml`, a Render Blueprint that creates the API
 
 - Admin-only routes use `requireAdmin`; public listing never exposes inactive services.
 - `GET /user` is admin-only and `includeInactive` is rejected for non-admins.
-- Blocked accounts are rejected before route handlers run.
+- `GET /services/:id` requires a signed-in user and hides inactive services from non-admins.
+- Blocked accounts are rejected before route handlers run and cannot create a Better Auth session.
 - Appointment ownership is checked for customer reads and cancellations.
 - Stripe webhook signatures are verified before any transaction is recorded.
 - Local `uploads/` remains available only for legacy images created before ImgBB was adopted.

@@ -1,4 +1,5 @@
 import { betterAuth } from 'better-auth';
+import { APIError } from 'better-auth/api';
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import { fromNodeHeaders } from 'better-auth/node';
 import { jwt } from 'better-auth/plugins';
@@ -53,6 +54,8 @@ async function createAuth() {
     },
     emailAndPassword: {
       enabled: true,
+      minPasswordLength: 6,
+      maxPasswordLength: 128,
     },
     databaseHooks: {
       user: {
@@ -63,6 +66,19 @@ async function createAuth() {
               role: 'customer',
             },
           }),
+        },
+      },
+      session: {
+        create: {
+          before: async (session, ctx) => {
+            const user = await ctx?.context.internalAdapter.findUserById(session.userId);
+            if (user?.isBlocked) {
+              throw new APIError('FORBIDDEN', {
+                message: 'Your account has been blocked. Please contact the salon administrator.',
+                code: 'BLOCKED_USER',
+              });
+            }
+          },
         },
       },
     },

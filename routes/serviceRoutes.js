@@ -1,6 +1,6 @@
 import express from 'express';
 import { ObjectId } from 'mongodb';
-import { requireAdmin } from '../middleware/authMiddleware.js';
+import { requireAdmin, protect } from '../middleware/authMiddleware.js';
 import { getCollections } from '../db/collections.js';
 import { isValidHttpUrl, removeLocalUploadIfExists } from '../utils/upload.js';
 
@@ -44,8 +44,8 @@ async function listServices(req, res) {
 
 router.get('/services', listServices);
 
-// Get single service by ID
-router.get('/services/:id', async (req, res) => {
+// Get single service by ID (signed-in users only; inactive services are admin-only)
+router.get('/services/:id', protect, async (req, res) => {
   const { servicesCollection } = getCollections();
   try {
     const { id } = req.params;
@@ -55,6 +55,11 @@ router.get('/services/:id', async (req, res) => {
 
     const service = await servicesCollection.findOne({ _id: new ObjectId(id) });
     if (!service) {
+      return res.status(404).json({ success: false, message: 'Service not found' });
+    }
+
+    const isAdmin = String(req.user?.role || '').toLowerCase() === 'admin';
+    if (!isAdmin && String(service.status || 'active').toLowerCase() !== 'active') {
       return res.status(404).json({ success: false, message: 'Service not found' });
     }
 
