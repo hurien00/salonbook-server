@@ -37,6 +37,7 @@ REST API and Stripe webhook service for **SalonBook**, a role-based salon appoin
 ### Appointments
 
 - Customers request appointments for active services.
+- The API validates the date (today or later, `YYYY-MM-DD`) and the predefined time slot.
 - A date + time slot can only be booked once globally (across all services) while a `Pending` or `Confirmed` appointment exists.
 - Customers can cancel their own pending appointments.
 - Admins can confirm or cancel appointments and see all bookings.
@@ -155,6 +156,7 @@ All responses are JSON. Protected routes accept a Bearer JWT or a session cookie
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/services` | Public | List active services. Supports `search`, `category`, `sort=price_asc|price_desc`. |
+| `GET` | `/services/:id` | Public | Get a single service by id. |
 | `POST` | `/services` | Admin | Create a service. Requires a valid `image` URL. |
 | `PATCH` | `/services/:id` | Admin | Update a service. Optional `image` URL. |
 | `DELETE` | `/services/:id` | Admin | Delete a service. |
@@ -203,6 +205,7 @@ All responses are JSON. Protected routes accept a Bearer JWT or a session cookie
 |   `-- seed-admin.mjs      # Admin account seeding
 |-- utils/
 |   |-- appointmentHelpers.js
+|   |-- appointmentSlots.js # Server-side date/slot validation
 |   |-- stripe.js
 |   `-- upload.js
 |-- index.js                # App bootstrap
