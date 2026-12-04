@@ -211,12 +211,13 @@ All responses are JSON. Protected routes accept a Bearer JWT or a session cookie
 |   `-- upload.js
 |-- index.js                # App bootstrap
 |-- render.yaml             # Render Blueprint (build, start, health check)
+|-- Dockerfile              # Container image for Railway/Fly/Koyeb
 `-- .env.example
 ```
 
 ## Deployment Notes
 
-The repository ships with `render.yaml`, a Render Blueprint that creates the API with the correct build/start commands and health check. You can also deploy the same `npm start` command to Railway, Fly.io, or any Node 20+ host.
+The repository ships with `render.yaml`, a Render Blueprint that creates the API with the correct build/start commands and health check. A production `Dockerfile` is included for Railway, Fly.io, Koyeb, or any container host; the same `npm start` command works on any Node 20+ platform.
 
 ### 1. Database (MongoDB Atlas)
 
