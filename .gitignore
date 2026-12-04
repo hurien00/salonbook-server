@@ -4,3 +4,7 @@ node_modules
 .env.*.local
 uploads/*
 !uploads/.gitkeep
+
+.vercel
+.env*
+!.env.example

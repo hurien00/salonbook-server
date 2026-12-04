@@ -4,10 +4,12 @@ REST API and Stripe webhook service for **SalonBook**, a role-based salon appoin
 
 - Client repository: <https://github.com/hurien00/salonbook-client>
 - Server repository: <https://github.com/hurien00/salonbook-server>
+- Live client: <https://salonbook-client-ten-iota.vercel.app>
+- Live API: <https://salonbook-server-sable-omega.vercel.app>
 - Local client: <http://localhost:3000>
 - Local API: <http://localhost:5000>
 
-> Deployment note: the client and API URLs are environment-driven. Set `CLIENT_URL`, `BETTER_AUTH_URL`, and the client's `NEXT_PUBLIC_API_URL` / `API_PROXY_TARGET` to your deployed hosts (for example a Vercel frontend and a Render API). The client proxies API calls through a same-origin `/server-api` rewrite so cookies and Bearer auth work across domains.
+> Deployment note: the client and API URLs are environment-driven. Both projects are deployed on Vercel. Set `CLIENT_URL`, `BETTER_AUTH_URL`, and `ALLOWED_ORIGINS` to the client origin, and set the client's `API_PROXY_TARGET` to this API origin. The client proxies API calls through a same-origin `/server-api` rewrite so cookies and Bearer auth work across domains.
 
 ## Tech Stack
 
@@ -219,7 +221,7 @@ All responses are JSON. Protected routes accept a Bearer JWT or a session cookie
 
 ## Deployment Notes
 
-The repository ships with `render.yaml`, a Render Blueprint that creates the API with the correct build/start commands and health check. A production `Dockerfile` is included for Railway, Fly.io, Koyeb, or any container host; the same `npm start` command works on any Node 20+ platform.
+Both the client and this API are deployed on Vercel. The server exports the Express app from `app.js` (with `index.js` re-exporting it and only opening a port when not running on Vercel), so Vercel detects it automatically as a single Express function. `render.yaml` and the production `Dockerfile` remain available as alternatives for Render, Railway, Fly.io, or any container host.
 
 ### 1. Database (MongoDB Atlas)
 
@@ -227,23 +229,28 @@ The repository ships with `render.yaml`, a Render Blueprint that creates the API
 2. Allow network access from the hosting provider (`0.0.0.0/0` is the simplest option for evaluation).
 3. Copy the SRV connection string. Both the client and the API must use the **same** `BETTER_AUTH_DB_URI`; the database name is `salonbookdb`.
 
-### 2. API host (Render)
+### 2. API host (Vercel)
 
-1. Push this repository to GitHub, then in Render choose **New > Blueprint** and select the repo.
-2. Render reads `render.yaml`. Fill in the `sync: false` variables:
+1. Push this repository to GitHub, then in Vercel choose **Add New > Project** and import the repo. Vercel detects Express automatically; no build command or output directory is required.
+2. Add the environment variables below for **Production**:
 
    | Variable | Value |
    | --- | --- |
-   | `CLIENT_URL` | Deployed client origin, e.g. `https://salonbook.vercel.app` |
+   | `CLIENT_URL` | Deployed client origin, e.g. `https://salonbook-client-ten-iota.vercel.app` |
    | `BETTER_AUTH_URL` | Same deployed client origin |
+   | `ALLOWED_ORIGINS` | Optional comma-separated extra origins (preview domains) |
    | `BETTER_AUTH_DB_URI` | Atlas connection string |
    | `BETTER_AUTH_SECRET` | Long random secret, identical to the client |
    | `STRIPE_SECRET_KEY` | Stripe secret key (`sk_live_...` or `sk_test_...`) |
    | `STRIPE_WEBHOOK_SECRET` | Signing secret from the Stripe webhook endpoint |
-   | `ADMIN_PASSWORD` | Password for the seeded admin account |
+   | `JWT_ISSUER` | `salonbook` |
+   | `JWT_AUDIENCE` | `salonbook-api` |
+   | `JWT_EXPIRATION` | `15m` |
+   | `ADMIN_PASSWORD` | Optional; only used when running the seed script |
 
 3. Deploy. Confirm `https://<api-host>/api/health` returns `{"status":"ok"}`.
-4. Seed the admin account from the Render shell (or locally with the production `BETTER_AUTH_DB_URI` and `BETTER_AUTH_SECRET`):
+4. In **Project Settings > Deployment Protection**, disable Vercel Authentication (SSO) so the API is publicly reachable by the client.
+5. The evaluation admin account already exists in the shared Atlas database. To re-seed it, run the script locally with the production `BETTER_AUTH_DB_URI` and `BETTER_AUTH_SECRET`:
 
    ```bash
    npm run seed:admin
@@ -256,7 +263,7 @@ The repository ships with `render.yaml`, a Render Blueprint that creates the API
 - **CORS:** set `CLIENT_URL` to the deployed client origin (no trailing slash needed). Add preview domains through the comma-separated `ALLOWED_ORIGINS` variable. `NODE_ENV=production` disables the localhost development fallback.
 - **Stripe webhooks:** register `https://<api-host>/webhooks/stripe` (or `/api/webhooks/stripe`) in the Stripe dashboard for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, and `checkout.session.expired`, then set `STRIPE_WEBHOOK_SECRET`.
 - **Images:** service and profile images are uploaded to ImgBB by the client. The API only stores and validates URLs, so no persistent local disk is required.
-- **Cold starts:** Render's free plan spins the API down after inactivity; the first request after idle can take several seconds. The client shows loading states while it wakes up.
+- **Serverless connections:** `app.js` caches one MongoDB client and one database/collection initialization per warm Vercel instance. Cold starts connect once, then reuse the pool for subsequent requests.
 
 ## Scripts
 
