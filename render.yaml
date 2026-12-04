@@ -1,0 +1,40 @@
+# Render Blueprint for the SalonBook Express API.
+# Create a new Blueprint from this repository in the Render dashboard, then
+# fill in the values marked sync: false. The client origin must be the
+# deployed Next.js URL, for example https://salonbook.vercel.app.
+services:
+  - type: web
+    name: salonbook-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_ISSUER
+        value: salonbook
+      - key: JWT_AUDIENCE
+        value: salonbook-api
+      - key: JWT_EXPIRATION
+        value: 15m
+      - key: CLIENT_URL
+        sync: false
+      - key: BETTER_AUTH_DB_URI
+        sync: false
+      - key: BETTER_AUTH_URL
+        sync: false
+      - key: BETTER_AUTH_SECRET
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: ADMIN_NAME
+        value: SalonBook Admin
+      - key: ADMIN_EMAIL
+        value: admin@salonbook.com
+      - key: ADMIN_PASSWORD
+        sync: false

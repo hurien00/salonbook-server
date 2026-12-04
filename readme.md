@@ -73,6 +73,7 @@ Copy `.env.example` to `.env` and fill in the values.
 | `PORT` | No | API port. Default `5000`. |
 | `NODE_ENV` | No | `development` or `production`. |
 | `CLIENT_URL` | Yes | Public client origin used for CORS. |
+| `ALLOWED_ORIGINS` | No | Extra comma-separated origins (for example a Vercel preview domain). |
 | `BETTER_AUTH_DB_URI` | Yes | MongoDB connection string shared with the client. Single source of the DB URI. |
 | `BETTER_AUTH_URL` | Yes | Public Better Auth origin (the Next.js app). |
 | `BETTER_AUTH_SECRET` | Yes | Shared Better Auth secret. Must match the client. |
@@ -209,16 +210,50 @@ All responses are JSON. Protected routes accept a Bearer JWT or a session cookie
 |   |-- stripe.js
 |   `-- upload.js
 |-- index.js                # App bootstrap
+|-- render.yaml             # Render Blueprint (build, start, health check)
 `-- .env.example
 ```
 
 ## Deployment Notes
 
+The repository ships with `render.yaml`, a Render Blueprint that creates the API with the correct build/start commands and health check. You can also deploy the same `npm start` command to Railway, Fly.io, or any Node 20+ host.
+
+### 1. Database (MongoDB Atlas)
+
+1. Create a free Atlas cluster and a database user with read/write access.
+2. Allow network access from the hosting provider (`0.0.0.0/0` is the simplest option for evaluation).
+3. Copy the SRV connection string. Both the client and the API must use the **same** `BETTER_AUTH_DB_URI`; the database name is `salonbookdb`.
+
+### 2. API host (Render)
+
+1. Push this repository to GitHub, then in Render choose **New > Blueprint** and select the repo.
+2. Render reads `render.yaml`. Fill in the `sync: false` variables:
+
+   | Variable | Value |
+   | --- | --- |
+   | `CLIENT_URL` | Deployed client origin, e.g. `https://salonbook.vercel.app` |
+   | `BETTER_AUTH_URL` | Same deployed client origin |
+   | `BETTER_AUTH_DB_URI` | Atlas connection string |
+   | `BETTER_AUTH_SECRET` | Long random secret, identical to the client |
+   | `STRIPE_SECRET_KEY` | Stripe secret key (`sk_live_...` or `sk_test_...`) |
+   | `STRIPE_WEBHOOK_SECRET` | Signing secret from the Stripe webhook endpoint |
+   | `ADMIN_PASSWORD` | Password for the seeded admin account |
+
+3. Deploy. Confirm `https://<api-host>/api/health` returns `{"status":"ok"}`.
+4. Seed the admin account from the Render shell (or locally with the production `BETTER_AUTH_DB_URI` and `BETTER_AUTH_SECRET`):
+
+   ```bash
+   npm run seed:admin
+   ```
+
+### 3. Cross-service settings
+
 - **Database and auth:** point the deployed client and API at the same `BETTER_AUTH_DB_URI` and share one `BETTER_AUTH_SECRET`. The JWT issuer and audience must match on both sides.
 - **Cross-domain cookies:** the client rewrites `/server-api/*` to the deployed API through `next.config.ts`. Browser requests stay same-origin, so Better Auth cookies are not dropped by third-party cookie rules, while API calls still use Bearer JWTs.
-- **CORS:** set `CLIENT_URL` to the deployed client origin. `NODE_ENV=production` removes the permissive development fallback.
-- **Stripe webhooks:** register `https://<api-host>/webhooks/stripe` (or `/api/webhooks/stripe`) in the Stripe dashboard and set `STRIPE_WEBHOOK_SECRET`.
+- **CORS:** set `CLIENT_URL` to the deployed client origin (no trailing slash needed). Add preview domains through the comma-separated `ALLOWED_ORIGINS` variable. `NODE_ENV=production` disables the localhost development fallback.
+- **Stripe webhooks:** register `https://<api-host>/webhooks/stripe` (or `/api/webhooks/stripe`) in the Stripe dashboard for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, and `checkout.session.expired`, then set `STRIPE_WEBHOOK_SECRET`.
 - **Images:** service and profile images are uploaded to ImgBB by the client. The API only stores and validates URLs, so no persistent local disk is required.
+- **Cold starts:** Render's free plan spins the API down after inactivity; the first request after idle can take several seconds. The client shows loading states while it wakes up.
 
 ## Scripts
 

@@ -16,21 +16,35 @@ import webhookRoutes from './routes/webhookRoutes.js';
 const app = express();
 const port = process.env.PORT || 5000;
 
-const allowedOrigins = [
-  process.env.CLIENT_URL || 'http://localhost:3000',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
-  'http://localhost:3004',
-  'http://127.0.0.1:3004',
-];
+function normalizeOrigin(value) {
+  return typeof value === 'string' ? value.trim().replace(/\/+$/, '') : '';
+}
+
+// Accept a single CLIENT_URL or a comma-separated ALLOWED_ORIGINS list so the
+// deployed API can serve the production site and any preview domains.
+const configuredOrigins = [process.env.CLIENT_URL, process.env.ALLOWED_ORIGINS]
+  .filter(Boolean)
+  .flatMap((value) => value.split(','))
+  .map(normalizeOrigin)
+  .filter(Boolean);
+
+const allowedOrigins = new Set([...configuredOrigins]);
+
+function isDevLoopback(origin) {
+  return (
+    process.env.NODE_ENV !== 'production' &&
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+  );
+}
 
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin) || process.env.NODE_ENV !== 'production') {
+      const normalized = normalizeOrigin(origin);
+      if (!origin || allowedOrigins.has(normalized) || isDevLoopback(normalized)) {
         callback(null, true);
       } else {
-        callback(new Error('Blocked by CORS policy'));
+        callback(new Error(`Blocked by CORS policy: ${origin}`));
       }
     },
     credentials: true,
