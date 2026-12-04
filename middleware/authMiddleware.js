@@ -20,7 +20,7 @@ async function createAuth() {
     throw new Error('BETTER_AUTH_SECRET is not configured on the server');
   }
 
-  authMongoClient = new MongoClient(getMongoUri());
+  authMongoClient = new MongoClient(getMongoUri(), { maxPoolSize: 10 });
   await authMongoClient.connect();
   const database = authMongoClient.db('salonbookdb');
 
