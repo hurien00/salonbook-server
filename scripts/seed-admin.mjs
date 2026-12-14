@@ -4,8 +4,8 @@ import { getMongoUri } from '../db/uri.js';
 import { getAuth } from '../middleware/authMiddleware.js';
 
 const ADMIN_NAME = process.env.ADMIN_NAME || 'SalonBook Admin';
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@salonbook.com').trim().toLowerCase();
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Admin@12345';
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@gmail.com').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Abcde1\\';
 const DB_NAME = 'salonbookdb';
 
 async function main() {
