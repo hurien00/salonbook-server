@@ -87,8 +87,8 @@ Copy `.env.example` to `.env` and fill in the values.
 | `STRIPE_SECRET_KEY` | Yes | Stripe secret key. |
 | `STRIPE_WEBHOOK_SECRET` | Yes | Stripe webhook signing secret. |
 | `ADMIN_NAME` | No | Name used by the admin seed script. |
-| `ADMIN_EMAIL` | No | Admin email. Default `admin@salonbook.com`. |
-| `ADMIN_PASSWORD` | No | Admin password. Default `Admin@12345`. |
+| `ADMIN_EMAIL` | No | Admin email. Default `admin@gmail.com`. |
+| `ADMIN_PASSWORD` | No | Admin password. Default `Abcde1\`. |
 
 `DB_USER` and `DB_PASSWORD` are no longer used. The API connects with `BETTER_AUTH_DB_URI` only.
 
@@ -130,11 +130,11 @@ Copy `.env.example` to `.env` and fill in the values.
 
 | Field | Value |
 | --- | --- |
-| Email | `admin@salonbook.com` |
-| Password | `Admin@12345` |
+| Email | `admin@gmail.com` |
+| Password | `Abcde1\` |
 | Role | `admin` |
 
-Sign in through the client at `/signin`; admins are redirected to `/dashboard/admin`. `npm run seed:admin` is idempotent: it creates the account when missing and always ensures the `admin` role and unblocked state. It does not overwrite an existing password. To reset the password, remove the Better Auth user for `admin@salonbook.com` and run the seed again, or set a different `ADMIN_EMAIL`.
+Sign in through the client at `/signin`; admins are redirected to `/dashboard/admin`. `npm run seed:admin` is idempotent: it creates the account when missing and always ensures the `admin` role and unblocked state. It does not overwrite an existing password. To reset the password, remove the Better Auth user for `admin@gmail.com` and run the seed again, or set a different `ADMIN_EMAIL`.
 
 ## API Reference
 
